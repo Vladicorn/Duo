@@ -8,10 +8,10 @@ docker compose version
 docker info >/dev/null
 [[ $(uname -m) == x86_64 ]] || { echo "Сборка x86_64";exit 1; }
 [[ -f .env ]] || {
- read -rp "Домен [duo.apeyron-cad.com]: " domain
+ read -rp "Домен (например duo.example.com): " domain
  read -rp "Email для Let's Encrypt: " email
- [[ ${domain:-duo.apeyron-cad.com} =~ ^[a-z0-9.-]+$ && $email =~ ^[a-zA-Z0-9+_.-]+@[a-zA-Z0-9.-]+$ ]] || exit 1
- printf 'DOMAIN=%s\nEMAIL=%s\nPROJECTS=sandbox\nDUO_GO_TESTS=\n' "${domain:-duo.apeyron-cad.com}" "$email" > .env
+ [[ $domain =~ ^[a-z0-9.-]+$ && $email =~ ^[a-zA-Z0-9+_.-]+@[a-zA-Z0-9.-]+$ ]] || { echo "Проверьте домен и email"; exit 1; }
+ printf 'DOMAIN=%s\nEMAIL=%s\nPROJECTS=sandbox\nDUO_GO_TESTS=\n' "$domain" "$email" > .env
 }
 # Read only recognised settings, never source a shell file.
 while IFS='=' read -r k v;do case "$k" in DOMAIN|EMAIL|PROJECTS|DUO_GO_TESTS)export "$k=$v";;esac;done <.env

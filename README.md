@@ -1,82 +1,176 @@
-# Duo 2.0 · сборка для проверки на Linux amd64
+# Duo
 
-В комплекте исходники Go и Vue и собранный фронтенд. Бинарник duo собирается внутри Docker на стадии golang, готовый duo2 не нужен. Нужны Docker Engine с плагином Compose v2, Python 3, Bash, OpenSSL, curl и доступ к Docker Hub, npm и proxy.golang.org. Сборка образов проходит на VPS. Go, Node, БД и CLI на хост устанавливать не нужно. Установщик не настраивает Docker, firewall, swap и DNS. Временная работа старого Duo и постоянные данные разделены. В этой версии миграция рассчитана на отдельную VPS с Duo 1.2 под root, доменом duo.apeyron-cad.com и nginx на хосте. Сначала убедитесь, что на nginx нет других сайтов.
+[Русская версия](README.ru.md)
 
-## Обновление 1.2
+Duo is a self-hosted web workspace where two coding agents, **Claude** (Claude Code CLI) and **Codex** (OpenAI Codex CLI), work on your repository together. Claude proposes or implements, Codex reviews, and you control Git from the browser. Everything runs in Docker on your own server, behind HTTPS, with a password and a one-time code (TOTP) for login.
 
-Сохраните архив в /root. Не распаковывайте поверх старой установки. Каталог /opt/duo2 должен быть новым.
+## Features
+
+**Dialog modes**
+
+- **Plan together.** Claude proposes a solution, then Codex reviews the plan and suggests improvements. Both work read-only.
+- **Develop + review.** Claude edits files (Read, Grep, Glob, Edit and Write tools; Bash is disabled). Codex then reviews the actual Git changes and ends with `APPROVED` or `CHANGES_REQUESTED`. The cycle repeats for up to five rounds.
+- **Ask Claude** and **Ask Codex.** A single read-only answer from one agent.
+
+**Workspace**
+
+- Answers stream live into the page, and the dialog history is kept per project.
+- Jump between answer and review pairs in long threads.
+- You can stop or resume a running task, and pick the Claude and Codex models per dialog.
+- The **Git diff** button shows uncommitted changes.
+- **Usage** shows the tokens reported by the CLIs, per dialog or per day.
+- Several projects (repositories) can live on one server, each with its own agents, logins and Git key.
+
+**Agent login from the browser**
+
+- "Agents and Git" → Claude or Codex → sign in through the provider's official link (Claude may ask for a one-time code, Codex shows a device code).
+- The login applies to the current project only.
+
+**Git panel**
+
+- **Show SSH key**: a per-project Ed25519 key to add as a GitHub or GitLab *Deploy key*. Start with read-only access.
+- **Import** into an empty project from `git@github.com:owner/repo.git`, `git@gitlab.com:group/repo.git` or public HTTPS. History is limited to the last 50 commits.
+- **New branch**, **Switch**, **Pull** (fast-forward only).
+- **Commit** includes all changes and needs you to type `COMMIT` to confirm.
+- **Push** needs a key with write access, a clean working tree, the exact commit SHA, and you to type `PUSH <branch>` to confirm. Pushing to `main` and `master` is blocked.
+
+**Optional Go tests**
+
+For projects listed in `DUO_GO_TESTS`, `go test -p 1 ./...` runs after each Claude edit. It runs in a separate container with no network and a read-only tree. A failed test blocks approval.
+
+## Requirements
+
+- A Linux x86-64 VPS with root access. Start with one project on 2 GB of RAM.
+- Docker Engine with the Compose plugin, Python 3, Bash, OpenSSL and curl.
+- Outbound access to Docker Hub, npm and the Go module proxy. Images, including the Go binary, are built on the server.
+- A domain whose DNS record points to the server, and free ports 80 and 443.
+- A Claude and/or OpenAI account for the agents.
+
+## Quick start
 
 ```bash
-cd /root
-docker compose version
-tar --no-same-owner -xzf duo-2.0-linux-amd64.tar.gz -C /opt
-cd /opt/duo2
-bash install.sh prepare
+git clone https://github.com/Vladicorn/Duo.git /opt/duo
+cd /opt/duo
+bash install.sh
 ```
 
-Подготовка создаст .env, compose.yaml и данные в /var/lib/duo2, проверит конфигурацию и соберёт образы. Старые службы продолжат работать. Примите домен по умолчанию или задайте свой, укажите email для ACME. Пароль от 16 символов вводится без отображения. Сканируйте QR через приложение TOTP или введите показанный ключ вручную. Убедитесь, что приложение генерирует шестизначный код. Сохраните секрет отдельно. Веб-логин duo. QR, секреты, коды входа и access.json нельзя присылать в чат. При повторном запуске QR не выводится.
+The installer will:
 
-Перед переключением дождитесь завершения всех задач. Нужны существующий действующий сертификат /etc/letsencrypt/live/DOMAIN, активные systemctl --user status duo и systemctl status nginx. Для старой SQLite используется /root/.local/share/duo/duo.db. Если БД или путь отличаются, адаптируйте скрипт. Проверьте наличие резервной копии. Сценарий остановит весь системный nginx и таймер certbot.timer. Для хоста с другими сайтами он не подходит.
+1. Ask for your **domain** and an **email** for Let's Encrypt, and save them to `.env`.
+2. Generate `compose.yaml` from `.env`, check it, and create the data directories under `/var/lib/duo2`.
+3. Build the images and initialise an empty Git repository for each project.
+4. Ask for a **password** (at least 16 characters, typed without echo) and print the **TOTP QR code** (see [One-time codes](#one-time-codes-totp)).
+5. Start the containers.
+
+Wait for the certificate to be issued (usually under a minute), then check the installation:
 
 ```bash
-cd /opt/duo2
-bash install.sh migrate
-```
-
-После MIGRATE старый сервис будет остановлен. Создаётся отдельный снимок SQLite, незавершённые задачи получают паузу. Папка sandbox копируется только при выборе COPY, включая .git, игнорируемые файлы и локальные изменения. Старый .git/config и хуки не переносятся: конфигурация создаётся заново, из неё сохраняются только origin и отслеживание веток. origin с логином или токеном в URL отклоняется. Проверьте заранее, что в рабочих файлах нет токенов и лишних секретов. Без COPY останется пустой репозиторий. Другие проекты вручную подключите отдельно. Сертификат копируется в отдельный каталог. Docker Certbot будет получать и продлевать собственный сертификат через HTTP-01. Старые CLI и файлы авторизации root в контейнеры не переносятся. В случае ошибок проверок выполняется попытка отката. Созданные этим запуском duo.db и скопированный проект переносятся в /var/lib/duo2/failed-migration-*, после исправления причины migrate можно запустить снова. Если терминал был закрыт, проверьте состояние обеих версий. Прежняя установка остаётся на диске. Не запускайте две версии одновременно.
-
-```bash
-docker compose ps
 bash verify.sh
+docker compose ps
 docker compose logs --tail=50 nginx server certbot
 ```
 
-Ручной откат после переключения со старой версии:
+Open `https://<your-domain>` and sign in as user **duo** with your password and the current 6-digit code.
 
-```bash
-cd /opt/duo2
-bash rollback.sh
-```
+Then, in the browser:
 
-Откат возвращает прежнюю БД и прежний проект. Изменения версии 2.0 в них автоматически не попадают. Повторную миграцию поверх уже существующей БД установщик не делает.
+1. Open "Agents and Git" and sign in to Claude and Codex.
+2. Under Git, click "Show SSH key", add the key as a Deploy key on GitHub or GitLab, paste the repository URL and click "Import".
+3. Create a branch, choose a mode and describe the task.
 
-## Чистая установка и обслуживание
-
-Если на машине нет старого Duo, порты 80/443 свободны, а DNS смотрит на VPS, выполните bash install.sh без аргументов. Дождитесь выпуска сертификата и проверьте bash verify.sh. При неуспешном ACME Certbot ждёт час до следующей попытки. Не вводите пароль через HTTP или при ошибке сертификата. Проверьте TLS и DNS. Для резервного копирования остановите новые задачи и запустите bash backup.sh. Службы кратковременно останавливаются. Архив в /var/backups содержит секреты. Храните зашифрованную копию отдельно. Обновление после замены исходников в /opt/duo2 с сохранением .env выполняет bash update.sh.
-
-Домен, почту, имена проектов меняйте в .env (см. .env.example). Для добавления проекта допишите уникальное имя через запятую в PROJECTS, например sandbox,api. Имена состоят из строчных латинских букв, цифр и дефиса. Повторно запустите bash install.sh. Не используйте старое имя для другого проекта. Удаление имени из конфигурации не удаляет его данные и старые контейнеры. После проверки изменений выполните docker compose up -d --remove-orphans. Не редактируйте сгенерированный compose.yaml вручную.
-
-## Работа в браузере
-
-- Слева «Агенты и Git». Выберите Claude или Codex, войдите по официальной ссылке и завершите подтверждение. У Claude может появиться поле переноса одноразового кода, у Codex — код устройства. Пароль провайдера вводится только у провайдера. Не открывайте чужие ссылки и не пересылайте коды. Пять минут на вход. Авторизация своя для каждого проекта. CLI меняют текстовые форматы. Если ссылка не появилась, отмените вход и используйте интерактивную команду внутри соответствующего контейнера.
-- Git → «Показать SSH-ключ». Добавьте этот публичный ключ в Deploy keys одного репозитория. Начинайте с доступа на чтение. В пустом проекте укажите git@github.com:owner/repo.git, git@gitlab.com:group/repo.git или HTTPS для публичного репозитория и выберите «Импорт». Поддерживаются github.com и gitlab.com. Ключи серверов Ed25519 в deploy/known_hosts сверены с официальными публикациями GitHub и GitLab. Не отключайте проверку при ротации ключей. Ветки поддерживают буквы ASCII, цифры, дефис и подчёркивание, до 64 символов. История импорта ограничена 50 коммитами.
-- Создайте ветку. В режиме «План вдвоём» Claude предлагает решение, затем Codex его проверяет. «Разработка + ревью» даёт Claude инструменты записи и до пяти раундов проверки Codex. Bash у Claude выключен. Изменения проверяйте через Git diff. Для неотслеживаемых файлов видны имена, перед коммитом отдельно проверьте содержимое. Коммит добавляет все изменения. Требуется подтверждение COMMIT. Push требует ключ с записью, точный SHA, чистую рабочую копию и ручное подтверждение PUSH имя-ветки. main и master исключены. Настройте защиту веток также на стороне Git.
-- Usage учитывает токены, которые вернули CLI. Ограничения подписки не вычисляются. Код TOTP нельзя использовать дважды. Сессии живут сутки, кнопка выхода аннулирует все сессии. Утеря TOTP требует перевыпуска access.json администратором и очистки таблицы sessions при остановленном сервере. Пароль хешируется Argon2id, TOTP-ключ хранится в закрытом файле, резервных кодов нет.
-- Для Go-тестов перечислите проекты в DUO_GO_TESTS и перезапустите установщик. Отдельный тестовый контейнер выполняет go test -p 1 ./... без сети и с деревом только для чтения. Зависимости должны быть доступны локально, например через vendor. Ограниченный tmpfs может быть мал для крупных тестов.
+If the CLI login link does not appear, sign in from the server instead:
 
 ```bash
 docker compose exec sandbox-claude claude auth login
 docker compose exec sandbox-codex codex login --device-auth
 ```
 
-## Изоляция и ресурсы
+## Domain and HTTPS
 
-nginx публикует только 80/443. Сервер доступен через внутреннюю сеть nginx, доступ к агентам и Git идёт через приватные Unix-сокеты. Docker socket не подключён. Все процессы приложения выполняются под UID 10001 с read_only, no-new-privileges и cap_drop ALL. Пользователь-администратор нужен на хосте для подготовки каталогов и переключения systemd. Убедитесь, что UID 10001 на хосте не принадлежит постороннему пользователю. Рекомендуется обычная конфигурация Docker без переназначения UID и без сторонних клиентов во внутренней сети.
+- Before installing, create an `A` record (and `AAAA` if you use IPv6) for your domain, for example `duo.example.com`, pointing to the server. Ports 80 and 443 must be free and reachable from the internet.
+- Certificates come from Let's Encrypt (HTTP-01) through the `certbot` container and renew automatically. nginx reloads by itself when a new certificate appears.
+- If issuing the certificate fails, certbot retries after an hour. Check DNS and ports with `docker compose logs certbot`.
+- **Never type the password over plain HTTP or past a certificate warning.**
+- Settings live in `.env` (see `.env.example`). The installer creates this file; it is not committed to Git.
 
-Данные хранятся под /var/lib/duo2. У каждого проекта свои папки work, claude, codex, git и IPC. Сервер не видит рабочую копию напрямую. Claude может менять файлы, .git монтируется отдельно только для чтения. Codex видит дерево только для чтения. Домашние каталоги агентов доступны соответствующим процессам, включая их собственную авторизацию. Git получает отдельный ключ и доступ на запись к своему дереву. Тестовый процесс не имеет учётных данных. Не используйте недоверенные репозитории, не кладите секреты в work. Воркеры имеют исходящий доступ к сети, включая потенциально доступные сетевые службы хоста. Это не полная изоляция от вредоносного кода. Дополнительно ограничьте сеть и внешний доступ к панели. Один владелец видит все проекты и все диалоги. Сама панель имеет полномочия запускать задачи.
+  ```
+  DOMAIN=duo.example.com
+  EMAIL=you@example.com
+  PROJECTS=sandbox
+  DUO_GO_TESTS=
+  ```
 
-На VPS с 2 ГБ RAM начните с одного проекта. Одна активная задача на все проекты. Лимиты по контейнерам не гарантируют, что их суммарный пик поместится в RAM. Проверяйте docker stats, особенно при первом входе, обновлении сертификата и сборке. Для каждого проекта остаются запущенные лёгкие процессы воркеров. Время шага до 30 минут. Остановка прерывает процесс, сохранённые изменения не откатываются.
+  To change the domain or email, edit `.env` and run `bash install.sh` again. Do not edit the generated `compose.yaml` by hand.
 
-## Проверки и исходники
+## One-time codes (TOTP)
 
-Бинарник собирается в Dockerfile (golang:1.25-bookworm, CGO). В комплекте готовый dist. Для локальной пересборки нужны gcc, Go 1.25.5 и Node 22+.
+Login needs two factors: the password and a 6-digit code from an authenticator app.
+
+- On first install, `install.sh` generates a secret key and prints it twice: as a QR code in the terminal and as a text key. Scan the QR with any TOTP app (Google Authenticator, Aegis, 2FAS, 1Password, Bitwarden and others), or type the key in by hand. Check that the app shows a 6-digit code that changes every 30 seconds.
+- **Save the secret key somewhere safe and separate.** The QR code is shown only once, and there are no recovery codes. Never send the QR code, the key or `access.json` to anyone.
+- The server accepts the current code and the codes for 30 seconds either side, so the server clock must be accurate (NTP). Each code works only once; if it was just used, wait for the next one.
+- After 5 failed attempts within 10 minutes, logins from that IP are blocked for 15 minutes.
+- A session lasts 24 hours. "Sign out on all devices" ends every session.
+- The password is stored as an Argon2id hash. The TOTP key is kept in `/var/lib/duo2/data/access.json`, which only the service user can read.
+
+**Lost the authenticator or the password?** Issue new credentials:
+
+```bash
+cd /opt/duo
+docker compose stop server
+rm /var/lib/duo2/data/access.json
+sqlite3 /var/lib/duo2/data/duo.db 'DELETE FROM sessions'   # drop old sessions (optional, needs sqlite3)
+bash install.sh                                              # asks for a new password and prints a new QR
+```
+
+## Projects
+
+- Add a project by appending a unique name to `PROJECTS`, separated by commas, for example `sandbox,api`. Then run `bash install.sh` again.
+- Names may contain lowercase Latin letters, digits and hyphens. Do not reuse an old name for a different project.
+- Removing a name keeps its data. To remove its old containers, run `docker compose up -d --remove-orphans`.
+- To enable Go tests for a project, add its name to `DUO_GO_TESTS`. Dependencies must be available offline, for example in a `vendor/` directory.
+
+## Maintenance
+
+| Task | Command |
+|---|---|
+| Health check | `bash verify.sh` |
+| Backup (briefly stops services; the archive in `/var/backups` contains secrets) | `bash backup.sh` |
+| Update after replacing the sources (keeps `.env`; runs backup, install and verify) | `bash update.sh` |
+
+Wait for running tasks to finish before a backup or an update. Keep an encrypted copy of the backup somewhere else.
+
+### Moving from an older Duo install on the same host
+
+This is for an old install with a systemd user service, SQLite at `/root/.local/share/duo/duo.db`, and nginx on the host. The host must have no other sites on that nginx, because migration stops the host's nginx and `certbot.timer`. It also needs a valid certificate in `/etc/letsencrypt/live/<domain>`.
+
+```bash
+bash install.sh prepare   # build and configure; the old service keeps running
+bash install.sh migrate   # type MIGRATE; snapshots the DB, switches to Docker
+bash rollback.sh          # manual rollback to the old service if needed
+```
+
+During migration, unfinished tasks are paused. The `sandbox` working copy is copied only if you type `COPY`. Its `.git/config` and hooks are not copied: only `origin` and branch tracking are kept. If anything fails, the old services are restored and the new snapshot is moved to `/var/lib/duo2/failed-migration-*`, so you can run `migrate` again.
+
+## Isolation and security
+
+- Only nginx is exposed (ports 80 and 443). The app server sits on an internal network and talks to the agents and Git through private Unix sockets. The Docker socket is not mounted.
+- Every container runs as UID 10001 with a read-only root filesystem, `no-new-privileges` and all capabilities dropped. Make sure UID 10001 on the host does not belong to another user.
+- Each project has its own `work`, `claude`, `codex` and `git` directories. Claude can write the working tree, but `.git` is mounted read-only for it. Codex sees the tree read-only. Only the Git worker holds the SSH key. The test container has no credentials and no network.
+- The agent containers can reach the internet, which may include network services on the host. **This is not full isolation from malicious code.** Do not use untrusted repositories, keep secrets out of `work`, and restrict network and panel access where you can.
+- There is one owner account, which sees all projects and dialogs.
+- One task runs at a time across all projects, and an agent step is limited to 30 minutes. Stopping a task kills the process, but file changes already made stay; check the diff.
+
+## Development
+
+To rebuild the frontend and binary locally, you need Go with CGO (gcc) and Node:
 
 ```bash
 npm ci
-./node_modules/.bin/vite build
-go test ./...
+./node_modules/.bin/vite build      # writes dist/, which is embedded into the binary
 go vet ./...
+go test ./...
 go build -trimpath -ldflags="-s -w" -o duo2 .
 ```
 
-Браузерный тест использует nginx, локальные порты 8090/18080/18443, OpenSSL, Python Playwright и Chromium с переменной CHROMIUM. Запускайте только на отдельной тестовой машине. Для запуска нужен доступ к Unix-сокетам. В среде разработки сокеты были запрещены, поэтому тест выполнялся на временной TCP-версии с имитацией ответов CLI. Docker daemon был недоступен. Проверены синтаксис Compose, ограничения монтирования в конфигурации, Go-тесты, загрузка через локальный nginx и браузерные сценарии. Запуск самого Compose, выдача сертификата, права реальных bind mounts, внешние Git-операции и сессии провайдеров требуют проверки на VPS.
+The Docker images build the binary themselves, so a prebuilt `duo2` is not needed for deployment. `test-browser.sh` runs a browser test with nginx, OpenSSL and Python Playwright. Run it only on a disposable test machine.
