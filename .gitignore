@@ -1,0 +1,8 @@
+.env
+node_modules/
+compose.yaml
+duo2
+duo
+*.db*
+*.pem
+access.json
