@@ -3,11 +3,12 @@ D=pathlib.Path(os.environ.get('DUO_DIR','/var/lib/duo2'))
 domain=os.environ['DOMAIN']
 email=os.environ['EMAIL']
 projects=os.environ['PROJECTS'].split(',')
-tests=os.getenv('DUO_GO_TESTS','').split(',')
+tests=[t for t in os.getenv('DUO_GO_TESTS','').split(',') if t]
 assert re.fullmatch('[a-z0-9][a-z0-9.-]+[.][a-z]{2,}',domain) and '..' not in domain
 assert re.fullmatch(r'[a-zA-Z0-9+_.-]+@[a-zA-Z0-9.-]+',email)
 assert all(re.fullmatch('[a-z0-9][a-z0-9-]{0,30}',p) for p in projects)
 assert len(set(projects))==len(projects)
+assert set(tests)<=set(projects),'DUO_GO_TESTS: проекта нет в PROJECTS'
 services={}
 def add(name,image,mem,vols,env,net=None,target=None):
  s=dict(image=image,user='10001:10001',init=True,read_only=True,cap_drop=['ALL'],security_opt=['no-new-privileges:true'],restart='unless-stopped',mem_limit=str(mem)+'m',pids_limit=128,tmpfs=['/tmp:size=128m,mode=1777'],volumes=vols,environment=env,logging={'driver':'json-file','options':{'max-size':'2m','max-file':'2'}})

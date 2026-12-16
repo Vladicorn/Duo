@@ -33,6 +33,7 @@ server {
  ssl_certificate /tls/fullchain.pem;
  ssl_certificate_key /tls/privkey.pem;
  ssl_protocols TLSv1.2 TLSv1.3;
+ add_header Strict-Transport-Security "max-age=31536000" always;
  client_max_body_size 150k;
  if ($host != DOMAIN) {return 444;}
  resolver 127.0.0.11 valid=10s ipv6=off;
@@ -56,6 +57,7 @@ if [ -s /tls/version ];then stamp=$(cat /tls/version); configure;fi
  [ -s /tls/version ] || continue
  new=$(cat /tls/version);[ "$new" != "$stamp" ] || continue
  configure
- if nginx -t -c /tmp/nginx.conf && nginx -c /tmp/nginx.conf -s reload;then stamp=$new;fi
+ if nginx -e stderr -t -c /tmp/nginx.conf && nginx -e stderr -c /tmp/nginx.conf -s reload;then stamp=$new;fi
 done)&
-exec nginx -c /tmp/nginx.conf -g 'daemon off;'
+# -e stderr: иначе nginx пытается открыть /var/log/nginx/error.log на read-only ФС.
+exec nginx -e stderr -c /tmp/nginx.conf -g 'daemon off;'

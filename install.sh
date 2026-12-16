@@ -64,7 +64,21 @@ if [[ "${1:-}" == migrate ]];then
  for f in fullchain.pem privkey.pem;do install -o 10001 -g 10001 -m600 "$LIVE/$f" "$D/tls/$f";done
  date +%s > "$D/tls/version"
  chown 10001:10001 "$D/tls/version"
- trap 'echo "Сбой. Возвращаю предыдущие службы"; bash rollback.sh' ERR
+ copied=
+ # При сбое возвращаем старые службы и убираем всё, что создал этот запуск,
+ # чтобы migrate можно было повторить. Ничего не удаляется: файлы переносятся в failed-*.
+ fail(){
+  echo "Сбой. Возвращаю предыдущие службы"
+  bash rollback.sh || echo "rollback.sh завершился с ошибкой, проверьте службы вручную"
+  failed="$D/failed-migration-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$failed"
+  for f in duo.db duo.db-wal duo.db-shm old.db old.db-wal old.db-shm;do
+   if [[ -e "$D/data/$f" ]];then mv "$D/data/$f" "$failed/";fi
+  done
+  if [[ -n "$copied" ]];then mv "$D/projects/sandbox/work" "$failed/work";fi
+  echo "Снимок перенесён в $failed. После исправления причины migrate можно запустить повторно."
+ }
+ trap fail ERR
  systemctl --user stop duo
  install -o 10001 -g 10001 -m600 "$OLD/duo.db" "$D/data/old.db"
  if [[ -s "$OLD/duo.db-wal" ]];then install -o 10001 -g 10001 -m600 "$OLD/duo.db-wal" "$D/data/old.db-wal";fi
@@ -75,9 +89,22 @@ if [[ "${1:-}" == migrate ]];then
  if [[ "$answer" == COPY ]];then
  dest="$D/projects/sandbox/work"
  if [[ -n "$(find "$dest" -mindepth 1 -maxdepth 1 ! -name .git -print -quit)" || -f "$dest/.git/config.lock" ]];then echo "Целевой каталог занят"; false;fi
- if [[ -L /root/projects/sandbox/.git ]] || grep -Eiq '(https?://[^/[:space:]]+@|extraheader|credential|sshcommand|pushurl|includeif|hooksPath)' /root/projects/sandbox/.git/config;then echo "Проверьте .git/config. Удалите встроенные секреты или подключите проект заново";false;fi
+ if [[ -L /root/projects/sandbox/.git ]];then echo ".git является ссылкой. Подключите проект заново";false;fi
+ copied=1
  cp -a /root/projects/sandbox/. "$dest/"
+ # Старый .git/config не переносится: фильтры, include.path, gpg.program, core.pager и т.п.
+ # могли бы запускать команды в git-воркере. Сохраняются только origin и отслеживание веток.
+ mv "$dest/.git/config" "$dest/.git/config.old"
+ rm -rf "$dest/.git/hooks" "$dest/.git/config.worktree"
  chown -hR 10001:10001 "$dest"
+ docker run --rm --network none --cap-drop ALL --read-only --security-opt no-new-privileges -v "$dest:/work" -w /work --entrypoint sh duo-local:git -ec '
+  old=.git/config.old
+  git init -q
+  url=$(git config --file "$old" --get remote.origin.url || :)
+  case "$url" in http*://*@*) echo "В origin встроены учётные данные. Удалите их или подключите проект заново" >&2; exit 1;; esac
+  if [ -n "$url" ];then git remote add origin "$url";fi
+  git config --file "$old" --get-regexp "^branch\..*\.(remote|merge)$" | while read -r k v;do git config "$k" "$v";done
+  rm -f "$old"'
  fi
  fi
  systemctl stop nginx

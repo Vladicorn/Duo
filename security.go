@@ -105,22 +105,30 @@ func secure(db *sql.DB, raw string, next http.Handler) http.Handler {
 			defer gate.Unlock()
 			r.SetBasicAuth("duo", q.Password)
 			if !guard.validate(w, r, now, func(_ string, p string) bool {
+				// Пароль проверяется всегда, чтобы время ответа не выдавало верный TOTP-код.
+				passOK := subtle.ConstantTimeCompare(hashPass(p, a.Salt), a.Hash) == 1
 				step := now.Unix() / 30
+				match := int64(-1)
 				for _, n := range []int64{step, step - 1, step + 1} {
-					if hmac.Equal([]byte(otp(a.Key, n)), []byte(q.Code)) && subtle.ConstantTimeCompare(hashPass(p, a.Salt), a.Hash) == 1 {
-						_, err := db.Exec("INSERT INTO used VALUES(?)", n)
-						return err == nil
+					if hmac.Equal([]byte(otp(a.Key, n)), []byte(q.Code)) {
+						match = n
 					}
 				}
-				return false
+				if !passOK || match < 0 {
+					return false
+				}
+				_, err := db.Exec("INSERT INTO used VALUES(?)", match)
+				return err == nil
 			}) {
 				return
 			}
 			token := hex.EncodeToString(random(32))
 			db.Exec("DELETE FROM sessions WHERE expires<=?", now.Unix())
 			db.Exec("DELETE FROM used WHERE step<?", now.Unix()/30-2)
-			_, e := db.Exec("INSERT INTO sessions VALUES(?,?)", digest(token), now.Add(24*time.Hour).Unix())
-			check(e)
+			if _, e := db.Exec("INSERT INTO sessions VALUES(?,?)", digest(token), now.Add(24*time.Hour).Unix()); e != nil {
+				internal(w, "session", e)
+				return
+			}
 			http.SetCookie(w, &http.Cookie{Name: name, Value: token, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: 86400})
 			w.WriteHeader(204)
 			return
@@ -140,8 +148,10 @@ func secure(db *sql.DB, raw string, next http.Handler) http.Handler {
 			return
 		}
 		if r.URL.Path == "/logout" && r.Method == "POST" {
-			_, e := db.Exec("DELETE FROM sessions")
-			check(e)
+			if _, e := db.Exec("DELETE FROM sessions"); e != nil {
+				internal(w, "logout", e)
+				return
+			}
 			http.SetCookie(w, &http.Cookie{Name: name, Path: "/", Secure: true, HttpOnly: true, MaxAge: -1})
 			w.WriteHeader(204)
 			return

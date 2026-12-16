@@ -109,7 +109,7 @@ func TestMigration(t *testing.T) {
 	snapshot()
 	dst := open("duo.db", nil)
 	defer dst.db.Close()
-	if dst.list("")[0].State != "paused" {
+	if js, e := dst.list(""); e != nil || js[0].State != "paused" {
 		t.Fatal("queued job launched after migration")
 	}
 }

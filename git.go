@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"os/exec"
 	"regexp"
@@ -19,15 +18,16 @@ func gitAction(ctx context.Context, dir string, q Request) Reply {
 	run := func(args ...string) (string, error) {
 		c := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.file.allow=never", "-c", "http.followRedirects=false", "-c", "user.name=Duo", "-c", "user.email=duo@localhost"}, args...)...)
 		c.Dir = dir
-		c.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -i /home/duo/id -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/home/duo/known_hosts")
+		c.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -i /home/duo/id -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/etc/ssh/ssh_known_hosts")
 		var b limited
 		c.Stdout = &b
 		c.Stderr = &b
 		e := c.Run()
+		out := b.String()
 		if b.full {
-			fmt.Fprintln(&b, "… вывод сокращён")
+			out += "\n… вывод сокращён\n"
 		}
-		return b.String(), e
+		return out, e
 	}
 	invalid := Reply{Error: "Проверьте репозиторий, ветку и подтверждение"}
 	command := func(args ...string) Reply {

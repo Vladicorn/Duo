@@ -1,4 +1,8 @@
 *
-!duo2
 !Dockerfile
 !deploy/known_hosts
+!go.mod
+!go.sum
+!*.go
+!dist
+!dist/**

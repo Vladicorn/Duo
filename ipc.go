@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,9 @@ import (
 )
 
 var projectName = regexp.MustCompile("^[a-z0-9][a-z0-9-]{0,30}$")
+
+// errBusy: воркер занят (вход в CLI, проверка статуса или другая операция). Запрос можно повторить.
+var errBusy = errors.New("Воркер занят, повторите позже")
 
 type Request struct {
 	Project, Who, Op, Prompt, Model, Code, Value, Confirm string
@@ -44,6 +48,9 @@ func call(ctx context.Context, base string, q Request, update func(string)) (Rep
 		return out, e
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusConflict {
+		return out, errBusy
+	}
 	if res.StatusCode != 200 {
 		return out, fmt.Errorf("worker: %s", res.Status)
 	}
@@ -134,7 +141,13 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	defer controlLock.Unlock()
 	if q.Op != "status" && q.Op != "key" {
 		s.Lock()
-		if s.active != 0 || len(s.list("WHERE json_extract(data,'$.State')='queued' LIMIT 1")) > 0 {
+		queued, e := s.list("WHERE json_extract(data,'$.State')='queued' LIMIT 1")
+		if e != nil {
+			s.Unlock()
+			internal(w, "control", e)
+			return
+		}
+		if s.active != 0 || len(queued) > 0 {
 			s.Unlock()
 			http.Error(w, "Дождитесь окончания задачи", 409)
 			return
@@ -146,6 +159,10 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
 	v, e := call(ctx, s.projects[q.Project], q, nil)
+	if errors.Is(e, errBusy) {
+		http.Error(w, e.Error(), 409)
+		return
+	}
 	if e != nil {
 		http.Error(w, e.Error(), 502)
 		return
@@ -176,6 +193,11 @@ func serveWorker() {
 			http.Error(w, "bad request", 400)
 			return
 		}
+		if q.Op == "run" && (role == "Claude" || role == "Codex") && flow.busy() {
+			// Идёт вход в CLI: сервер оставит задачу в очереди и повторит позже.
+			http.Error(w, "login in progress", 409)
+			return
+		}
 		enc := json.NewEncoder(w)
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
 		defer cancel()
@@ -190,8 +212,6 @@ func serveWorker() {
 		case "Claude", "Codex":
 			if q.Op != "run" {
 				a = flow.handle(ctx, role, q)
-			} else if flow.busy() {
-				a.Error = "Закончите вход в CLI"
 			} else {
 				a.Meter.Model = q.Model
 				var err error

@@ -53,7 +53,10 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 		since = time.Now().Add(-24 * time.Hour).Unix()
 	}
 	rows, e := s.db.Query(`SELECT who,model,sum(inp),sum(outp),sum(cache),count(*) FROM usage WHERE (chat=? AND ?>0) OR (?=0 AND at>=?) GROUP BY who,model ORDER BY who,model`, chat, chat, chat, since)
-	check(e)
+	if e != nil {
+		internal(w, "usage", e)
+		return
+	}
 	defer rows.Close()
 	type row struct {
 		Who, Model                  string
@@ -62,9 +65,15 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 	out := []row{}
 	for rows.Next() {
 		var v row
-		check(rows.Scan(&v.Who, &v.Model, &v.Input, &v.Output, &v.Cache, &v.Calls))
+		if e = rows.Scan(&v.Who, &v.Model, &v.Input, &v.Output, &v.Cache, &v.Calls); e != nil {
+			internal(w, "usage", e)
+			return
+		}
 		out = append(out, v)
 	}
-	check(rows.Err())
+	if e = rows.Err(); e != nil {
+		internal(w, "usage", e)
+		return
+	}
 	json.NewEncoder(w).Encode(out)
 }

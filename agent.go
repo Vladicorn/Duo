@@ -74,8 +74,7 @@ func finish(j *Job, who, result string) {
 		j.State = "queued"
 		return
 	}
-	lines := strings.Split(strings.TrimSpace(result), "\n")
-	switch strings.TrimSpace(lines[len(lines)-1]) {
+	switch verdict(result) {
 	case "APPROVED":
 		j.State = "approved"
 	case "CHANGES_REQUESTED":
@@ -89,6 +88,13 @@ func finish(j *Job, who, result string) {
 		j.Step--
 		j.Error = "Нет явного вердикта. Продолжить — повторить ревью."
 	}
+}
+
+// verdict возвращает последнюю строку ответа без Markdown-оформления и знаков препинания,
+// чтобы «**APPROVED**», «`APPROVED`» и «APPROVED.» считались вердиктом.
+func verdict(result string) string {
+	lines := strings.Split(strings.TrimSpace(result), "\n")
+	return strings.ToUpper(strings.Trim(lines[len(lines)-1], " \t\r*_`.:!>#"))
 }
 func agent(meter *Meter, ctx context.Context, dir, who, prompt string, edit bool, update func(string)) (string, error) {
 	var c *exec.Cmd

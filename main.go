@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -66,27 +67,42 @@ func open(path string, projects map[string]string) *Server {
 	check(e)
 	return &Server{db: db, projects: projects}
 }
-func (s *Server) list(where string, args ...any) []Job {
+
+// userError — ошибка ввода или состояния, которую можно показать пользователю (HTTP 409).
+type userError string
+
+func (e userError) Error() string { return string(e) }
+
+func (s *Server) list(where string, args ...any) ([]Job, error) {
 	rows, e := s.db.Query("SELECT data FROM jobs "+where, args...)
-	check(e)
+	if e != nil {
+		return nil, e
+	}
 	defer rows.Close()
 	out := []Job{}
 	for rows.Next() {
 		var b []byte
 		var j Job
-		check(rows.Scan(&b))
-		check(json.Unmarshal(b, &j))
+		if e = rows.Scan(&b); e != nil {
+			return nil, e
+		}
+		if e = json.Unmarshal(b, &j); e != nil {
+			return nil, fmt.Errorf("job: %w", e)
+		}
 		out = append(out, j)
 	}
-	check(rows.Err())
-	return out
+	return out, rows.Err()
 }
-func (s *Server) save(j Job) {
+func (s *Server) save(j Job) error {
 	b, e := json.Marshal(j)
-	check(e)
-	_, e = s.db.Exec("INSERT OR REPLACE INTO jobs VALUES(?,?)", j.ID, string(b))
-	check(e)
+	if e != nil {
+		return e
+	}
+	if _, e = s.db.Exec("INSERT OR REPLACE INTO jobs VALUES(?,?)", j.ID, string(b)); e != nil {
+		return e
+	}
 	s.rev++
+	return nil
 }
 func entry(a, t string) Entry { return Entry{nil, a, t, time.Now().Unix()} }
 func (s *Server) action(a struct {
@@ -95,9 +111,9 @@ func (s *Server) action(a struct {
 }) error {
 	s.Lock()
 	defer s.Unlock()
-	bad := fmt.Errorf("Проверьте проект, режим и состояние диалога")
+	bad := userError("Проверьте проект, режим и состояние диалога")
 	if !validModel.MatchString(a.ClaudeModel) || !validModel.MatchString(a.CodexModel) {
-		return fmt.Errorf("Недопустимый ID модели")
+		return userError("Недопустимый ID модели")
 	}
 	if a.Action == "send" {
 		if s.projects[a.Project] == "" || strings.TrimSpace(a.Text) == "" || len(a.Text) > 24000 {
@@ -109,27 +125,43 @@ func (s *Server) action(a struct {
 			return bad
 		}
 		var id int64
-		check(s.db.QueryRow("SELECT coalesce(max(id),0)+1 FROM jobs").Scan(&id))
+		if e := s.db.QueryRow("SELECT coalesce(max(id),0)+1 FROM jobs").Scan(&id); e != nil {
+			return e
+		}
 		if a.Chat == 0 {
 			a.Chat = id
 		} else {
-			js := s.list("WHERE id=?", a.Chat)
+			js, e := s.list("WHERE id=?", a.Chat)
+			if e != nil {
+				return e
+			}
 			if len(js) != 1 || js[0].Project != a.Project || js[0].Chat != a.Chat {
 				return bad
 			}
-			last := s.list("WHERE json_extract(data,'$.Chat')=? ORDER BY id DESC LIMIT 1", a.Chat)[0]
+			tail, e := s.list("WHERE json_extract(data,'$.Chat')=? ORDER BY id DESC LIMIT 1", a.Chat)
+			if e != nil {
+				return e
+			}
+			if len(tail) != 1 {
+				return bad
+			}
+			last := tail[0]
 			if last.State == "running" || last.State == "queued" {
-				return fmt.Errorf("Сначала остановите текущий запрос")
+				return userError("Сначала остановите текущий запрос")
 			}
 			if last.State == "paused" || last.State == "error" {
 				last.State = "closed"
-				s.save(last)
+				if e = s.save(last); e != nil {
+					return e
+				}
 			}
 		}
-		s.save(Job{ClaudeModel: a.ClaudeModel, CodexModel: a.CodexModel, ID: id, Chat: a.Chat, Project: a.Project, Mode: a.Mode, State: "queued", Messages: []Entry{entry("Вы", a.Text)}})
-		return nil
+		return s.save(Job{ClaudeModel: a.ClaudeModel, CodexModel: a.CodexModel, ID: id, Chat: a.Chat, Project: a.Project, Mode: a.Mode, State: "queued", Messages: []Entry{entry("Вы", a.Text)}})
 	}
-	js := s.list("WHERE id=?", a.ID)
+	js, e := s.list("WHERE id=?", a.ID)
+	if e != nil {
+		return e
+	}
 	if len(js) != 1 {
 		return bad
 	}
@@ -148,75 +180,115 @@ func (s *Server) action(a struct {
 	default:
 		return bad
 	}
-	s.save(j)
-	return nil
+	return s.save(j)
 }
 func (s *Server) worker() {
 	for {
-		s.Lock()
-		if s.maintenance {
-			s.Unlock()
-			time.Sleep(400 * time.Millisecond)
-			continue
+		if pause := s.runNext(); pause > 0 {
+			time.Sleep(pause)
 		}
-		js := s.list("WHERE json_extract(data,'$.State') IN ('running','queued') ORDER BY id LIMIT 1")
-		if len(js) == 0 {
-			s.Unlock()
-			time.Sleep(400 * time.Millisecond)
-			continue
-		}
-		j := js[0]
-		dir := s.projects[j.Project]
-		if dir == "" {
-			j.State = "error"
-			j.Error = "Проект отсутствует в конфигурации"
-			s.save(j)
-			s.Unlock()
-			continue
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-		s.active = j.ID
-		s.cancel = cancel
-		j.State = "running"
-		s.save(j)
-		past := s.list("WHERE json_extract(data,'$.Chat')=? AND id<? ORDER BY id DESC LIMIT 6", j.Chat, j.ID)
-		s.Unlock()
-		who, prompt := prepare(j, past)
-		model := j.ClaudeModel
-		if who == "Codex" {
-			model = j.CodexModel
-		}
-		meter := &Meter{Model: model}
-		result, report, ok, err := remoteAgent(ctx, dir, who, prompt, j.Mode == "auto", meter, func(t string) { s.Lock(); s.draft = t; s.rev++; s.Unlock() })
-		cancel()
-		s.Lock()
-		if meter.Known {
-			_, e := s.db.Exec("INSERT INTO usage VALUES(?,?,?,?,?,?,?)", time.Now().Unix(), j.Chat, who, meter.Model, meter.Input, meter.Output, meter.Cache)
-			check(e)
-		}
-		s.active = 0
-		s.draft = ""
-		s.rev++
-		if s.list("WHERE id=?", j.ID)[0].State == "running" {
-			if err != nil {
-				j.State = "error"
-				j.Error = err.Error()
-			} else {
-				finish(&j, who, result)
-				j.Messages[len(j.Messages)-1].Meter = meter
-				if report != "" {
-					j.Messages = append(j.Messages, entry("Go", report))
-					j.TestsFailed = !ok
-				}
-				if j.State == "approved" && j.TestsFailed {
-					j.State = "limit"
-					j.Error = "Codex одобрил, но тесты не прошли"
-				}
-			}
-			s.save(j)
-		}
-		s.Unlock()
 	}
+}
+
+// runNext выполняет одну задачу из очереди и возвращает паузу перед следующей попыткой.
+// Ошибки БД пишутся в лог и не останавливают процесс.
+func (s *Server) runNext() time.Duration {
+	const idle, retry = 400 * time.Millisecond, 3 * time.Second
+	s.Lock()
+	if s.maintenance {
+		s.Unlock()
+		return idle
+	}
+	js, e := s.list("WHERE json_extract(data,'$.State') IN ('running','queued') ORDER BY id LIMIT 1")
+	if e != nil {
+		s.Unlock()
+		log.Println("worker:", e)
+		return retry
+	}
+	if len(js) == 0 {
+		s.Unlock()
+		return idle
+	}
+	j := js[0]
+	dir := s.projects[j.Project]
+	if dir == "" {
+		j.State = "error"
+		j.Error = "Проект отсутствует в конфигурации"
+		e = s.save(j)
+		s.Unlock()
+		if e != nil {
+			log.Println("worker:", e)
+			return retry
+		}
+		return 0
+	}
+	j.State = "running"
+	if e = s.save(j); e != nil {
+		s.Unlock()
+		log.Println("worker:", e)
+		return retry
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	s.active = j.ID
+	s.cancel = cancel
+	past, e := s.list("WHERE json_extract(data,'$.Chat')=? AND id<? ORDER BY id DESC LIMIT 6", j.Chat, j.ID)
+	if e != nil {
+		log.Println("worker: история:", e)
+		past = nil
+	}
+	s.Unlock()
+	who, prompt := prepare(j, past)
+	model := j.ClaudeModel
+	if who == "Codex" {
+		model = j.CodexModel
+	}
+	meter := &Meter{Model: model}
+	result, report, ok, err := remoteAgent(ctx, dir, who, prompt, j.Mode == "auto", meter, func(t string) { s.Lock(); s.draft = t; s.rev++; s.Unlock() })
+	cancel()
+	s.Lock()
+	defer s.Unlock()
+	if meter.Known {
+		if _, e := s.db.Exec("INSERT INTO usage VALUES(?,?,?,?,?,?,?)", time.Now().Unix(), j.Chat, who, meter.Model, meter.Input, meter.Output, meter.Cache); e != nil {
+			log.Println("worker: usage:", e)
+		}
+	}
+	s.active = 0
+	s.draft = ""
+	s.rev++
+	now, e := s.list("WHERE id=?", j.ID)
+	if e != nil {
+		log.Println("worker:", e)
+		return retry
+	}
+	if len(now) != 1 || now[0].State != "running" {
+		return 0
+	}
+	var pause time.Duration
+	switch {
+	case errors.Is(err, errBusy):
+		// Воркер занят входом в CLI или проверкой статуса: задача остаётся в очереди.
+		j.State = "queued"
+		pause = retry
+	case err != nil:
+		j.State = "error"
+		j.Error = err.Error()
+	default:
+		finish(&j, who, result)
+		j.Messages[len(j.Messages)-1].Meter = meter
+		if report != "" {
+			j.Messages = append(j.Messages, entry("Go", report))
+			j.TestsFailed = !ok
+		}
+		if j.State == "approved" && j.TestsFailed {
+			j.State = "limit"
+			j.Error = "Codex одобрил, но тесты не прошли"
+		}
+	}
+	if e = s.save(j); e != nil {
+		log.Println("worker:", e)
+		return retry
+	}
+	return pause
 }
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -242,6 +314,12 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
+
+// internal пишет ошибку в лог и отвечает 500 без подробностей.
+func internal(w http.ResponseWriter, where string, e error) {
+	log.Println(where+":", e)
+	http.Error(w, "Внутренняя ошибка сервера", 500)
+}
 func (s *Server) handler(pass string) http.Handler {
 	mux := http.NewServeMux()
 	sub, e := fs.Sub(assets, "dist")
@@ -255,8 +333,13 @@ func (s *Server) handler(pass string) http.Handler {
 		for k := range s.projects {
 			projects = append(projects, k)
 		}
-		data := map[string]any{"projects": projects, "jobs": s.list("ORDER BY id DESC LIMIT 100"), "active": s.active, "draft": s.draft}
+		jobs, e := s.list("ORDER BY id DESC LIMIT 100")
+		data := map[string]any{"projects": projects, "jobs": jobs, "active": s.active, "draft": s.draft}
 		s.Unlock()
+		if e != nil {
+			internal(w, "state", e)
+			return
+		}
 		json.NewEncoder(w).Encode(data)
 	})
 	mux.HandleFunc("POST /action", func(w http.ResponseWriter, r *http.Request) {
@@ -269,7 +352,12 @@ func (s *Server) handler(pass string) http.Handler {
 			return
 		}
 		if e := s.action(a); e != nil {
-			http.Error(w, e.Error(), 409)
+			var ue userError
+			if errors.As(e, &ue) {
+				http.Error(w, e.Error(), 409)
+				return
+			}
+			internal(w, "action", e)
 			return
 		}
 	})
